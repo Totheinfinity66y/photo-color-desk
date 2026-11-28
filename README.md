@@ -1,2 +1,23 @@
-# photo-color-desk
-Local-first batch photo adjustment and compression for Windows
+# 照片调色工作台 / Photo Color Desk
+
+在本机批量调色、预览和压缩照片的 Windows 网页工具。亮度、对比度、自然饱和度和饱和度的参数是近似效果，不等同于 Photoshop 算法。
+
+## 使用 Release
+
+下载 `PhotoColorDesk-Windows-x64.zip`，解压整个文件夹，双击 `PhotoColorDesk.exe`。保持解压文件夹内的文件完整。浏览器会打开本地界面；可以给该程序创建桌面快捷方式。退出时点击页面的“退出工具”。无需上传照片或安装 Python。
+
+1. 将照片拖入页面；如需加入同文件夹的其他照片，点击“扫描文件夹并添加”，选择原照片所在文件夹。也可直接选择照片，默认自动加入其同目录的照片。
+2. 调整四项参数、输出文件夹及 JPEG 单张大小上限。PNG 选项不受大小上限控制。
+3. 可先生成原图和调色压缩后的对比预览，再开始批处理。
+
+浏览器不会暴露拖入照片的本地路径，因此扫描必须由用户通过文件夹选择窗口授权。只扫描选定文件夹的直接子文件；相同内容只加入一次。处理不覆盖已有文件。JPEG 使用有损压缩，保留像素尺寸和完整色度采样；PNG 使用无损编码。原始 EXIF/GPS 元数据不保留。透明图片请选 PNG；RAW、HDR、高位深及一般多帧文件不支持。
+
+## 从源码运行
+
+需要 Python 3.12、Pillow 和 NumPy。安装依赖后执行 `python web_app.py`。依赖版本及 Windows 打包流程见 [发布工作流](.github/workflows/release.yml)。
+
+程序只监听本机回环地址；图片处理在本机进行。切勿将浏览器启动时的完整地址分享给其他人。
+
+## License
+
+MIT。依赖项目各自的许可证仍然适用。
