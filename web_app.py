@@ -25,6 +25,16 @@ ITEMS = {}
 jobs = {}
 
 
+def create_job():
+    resume = threading.Event()
+    resume.set()
+    return {'done': False, 'current': '', 'results': [], 'paused': False, 'resume': resume}
+
+
+def public_state(state):
+    return {k: v for k, v in state.items() if k != 'resume'}
+
+
 def choose_dialog(kind):
     result = Path(TEMP.name) / (uuid.uuid4().hex + '.json')
     command = [sys.executable]
@@ -48,7 +58,7 @@ def choose_directory():
     return choose_dialog('directory')
 
 
-def add_item(path, name=None):
+def add_item(path, name=None, origin='folder'):
     path = Path(path).resolve()
     if not path.is_file() or path.suffix.lower() not in adjust.EXTENSIONS:
         raise ValueError('不是支持的图片文件')
@@ -57,12 +67,21 @@ def add_item(path, name=None):
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(chunk)
     key = uuid.uuid4().hex
-    ITEMS[key] = {'path': path, 'name': name or path.name}
-    return {'id': key, 'name': name or path.name, 'bytes': path.stat().st_size, 'digest': digest.hexdigest()}
+    ITEMS[key] = {'path': path, 'name': name or path.name, 'origin': origin}
+    return {'id': key, 'name': name or path.name, 'bytes': path.stat().st_size,
+            'digest': digest.hexdigest(), 'uploaded': origin == 'upload'}
 
 
 def scan_folder(parent):
     return [add_item(p) for p in sorted(parent.iterdir()) if p.is_file() and p.suffix.lower() in adjust.EXTENSIONS]
+
+
+def measure_center(path, target):
+    with Image.open(path) as img:
+        img.draft('RGB', (640, 640))
+        img = ImageOps.exif_transpose(img)
+        luma = adjust.center_luma(img)
+    return luma, adjust.brightness_for_luma(luma, target)
 
 
 def options(data):
@@ -120,15 +139,27 @@ def run_job(job, data):
         mb = float(data['max_mb'])
         if not 0.05 <= mb <= 100:
             raise ValueError('大小上限必须在 0.05–100 MB 之间')
+        auto_target = data.get('auto_target')
+        if auto_target is not None:
+            auto_target = float(auto_target)
+            if not 0.01 <= auto_target <= 0.99:
+                raise ValueError('目标中心亮度必须在 1–99% 之间')
         for key in ids:
+            state['resume'].wait()
+            state['paused'] = False
             item = ITEMS[key]
             try:
                 state['current'] = item['name']
+                if item.get('brightness') is None and auto_target is not None:
+                    item['center'], item['brightness'] = measure_center(item['path'], auto_target)
+                item_opts = opts
+                if item.get('brightness') is not None:
+                    item_opts = SimpleNamespace(**{**vars(opts), 'brightness': item['brightness']})
                 ext = '.jpg' if kind == 'jpeg' else '.png'
                 dest = out / (Path(item['name']).stem + ext)
                 if dest.exists():
                     raise FileExistsError('输出文件已存在，已跳过')
-                im, icc = render(item, opts)
+                im, icc = render(item, item_opts)
                 if kind == 'jpeg':
                     q, payload = encode(im, icc, int(mb * 1_000_000))
                 else:
@@ -165,7 +196,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             url = urllib.parse.urlsplit(self.path)
             if url.path == '/api/status':
-                return self.send(jobs[urllib.parse.parse_qs(url.query)['id'][0]])
+                return self.send(public_state(jobs[urllib.parse.parse_qs(url.query)['id'][0]]))
             self.send({'error': '未知请求'}, 404)
         except Exception as e:
             self.send({'error': str(e)}, 400)
@@ -188,7 +219,7 @@ class Handler(BaseHTTPRequestHandler):
                         chunk = self.rfile.read(min(1024 * 1024, remaining))
                         if not chunk: raise ValueError('文件上传不完整')
                         f.write(chunk); remaining -= len(chunk)
-                return self.send(add_item(path, name))
+                return self.send(add_item(path, name, origin='upload'))
             data = json.loads(self.rfile.read(length) or b'{}')
             if self.path == '/api/default':
                 import ctypes
@@ -217,11 +248,58 @@ class Handler(BaseHTTPRequestHandler):
                 if data.get('scan'):
                     return self.send({'items': scan_folder(parent), 'output': str(parent / 'PS-调色')})
                 return self.send({'items': [add_item(p) for p in files], 'output': str(parent / 'PS-调色')})
+            if self.path == '/api/siblings':
+                item = ITEMS[data['id']]
+                if item.get('origin') == 'upload':
+                    raise ValueError('拖入的照片无法得知原文件夹；请用“扫描文件夹并添加”')
+                parent = item['path'].parent
+                return self.send({'items': scan_folder(parent), 'folder': str(parent)})
+            if self.path == '/api/center-brightness':
+                target = float(data.get('target', 0.5))
+                if not 0.01 <= target <= 0.99:
+                    raise ValueError('目标中心亮度必须在 1–99% 之间')
+                results = []
+                for key in data['ids']:
+                    item = ITEMS[key]
+                    try:
+                        item['center'], item['brightness'] = measure_center(item['path'], target)
+                        results.append({'id': key, 'center': item['center'], 'brightness': item['brightness']})
+                    except Exception as exc:
+                        results.append({'id': key, 'error': str(exc)})
+                return self.send({'items': results})
+            if self.path == '/api/clear-brightness':
+                for key in data['ids']:
+                    ITEMS[key].pop('center', None)
+                    ITEMS[key].pop('brightness', None)
+                return self.send({'ok': True})
+            if self.path == '/api/pause':
+                state = jobs[data['job']]
+                if state['done']:
+                    raise ValueError('任务已结束')
+                state['paused'] = True
+                state['resume'].clear()
+                return self.send(public_state(state))
+            if self.path == '/api/resume':
+                state = jobs[data['job']]
+                if state['done']:
+                    raise ValueError('任务已结束')
+                state['resume'].set()
+                state['paused'] = False
+                return self.send(public_state(state))
             if self.path == '/api/preview':
                 item = ITEMS[data['id']]
                 with Image.open(item['path']) as src:
                     original = ImageOps.exif_transpose(src).convert('RGB'); original.thumbnail((720, 480))
-                edited, icc = render(item, options(data))
+                opts = options(data)
+                auto_target = data.get('auto_target')
+                if item.get('brightness') is None and auto_target is not None:
+                    auto_target = float(auto_target)
+                    if not 0.01 <= auto_target <= 0.99:
+                        raise ValueError('目标中心亮度必须在 1–99% 之间')
+                    item['center'], item['brightness'] = measure_center(item['path'], auto_target)
+                if item.get('brightness') is not None:
+                    opts = SimpleNamespace(**{**vars(opts), 'brightness': item['brightness']})
+                edited, icc = render(item, opts)
                 quality = None
                 size = None
                 if data.get('format') == 'jpeg':
@@ -235,10 +313,12 @@ class Handler(BaseHTTPRequestHandler):
                 import base64
                 for image in (original, edited.convert('RGB')):
                     b = io.BytesIO(); image.save(b, format='JPEG', quality=88); images.append(base64.b64encode(b.getvalue()).decode())
-                return self.send({'original': images[0], 'edited': images[1], 'bytes': size, 'quality': quality})
+                return self.send({'original': images[0], 'edited': images[1], 'bytes': size,
+                                  'quality': quality, 'brightness': opts.brightness,
+                                  'center': item.get('center')})
             if self.path == '/api/run':
                 if not data.get('ids'): raise ValueError('请先添加照片')
-                job = uuid.uuid4().hex; jobs[job] = {'done': False, 'current': '', 'results': []}
+                job = uuid.uuid4().hex; jobs[job] = create_job()
                 threading.Thread(target=run_job, args=(job, data), daemon=True).start()
                 return self.send({'job': job})
             self.send({'error': '未知请求'}, 404)
@@ -269,9 +349,12 @@ def self_test(result_file):
         source = root / 'input.jpg'
         Image.new('RGB', (240, 160), (105, 125, 160)).save(source)
         item = add_item(source)
+        luma, brightness = measure_center(source, 0.5)
+        if not (0 <= luma <= 1 and 0 <= brightness <= 100):
+            raise RuntimeError('中心亮度计算失败')
         output = root / 'out'
         job = uuid.uuid4().hex
-        jobs[job] = {'done': False, 'current': '', 'results': []}
+        jobs[job] = create_job()
         run_job(job, dict(ids=[item['id']], output=str(output), format='jpeg', max_mb=0.1,
                           brightness=40, contrast=20, vibrance=20, saturation=10))
         result = jobs[job]['results']

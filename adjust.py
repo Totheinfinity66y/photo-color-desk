@@ -1,6 +1,7 @@
 """Batch photo adjustment; approximate controls, not Photoshop algorithms."""
 import argparse
 import io
+import math
 import sys
 from pathlib import Path
 
@@ -32,6 +33,36 @@ def adjust(im, brightness, contrast, vibrance, saturation):
     rgb = gray[..., None] + (rgb - gray[..., None]) * (1.0 + amount)
     a[..., :3] = np.clip(rgb, 0, 1)
     return Image.fromarray(np.round(a * 255).astype(np.uint8))
+
+
+def center_luma(image, fraction=0.5):
+    """Mean sRGB luma of the central square, 0..1 (1 = white)."""
+    if 'A' in image.getbands() or 'transparency' in image.info:
+        rgba = image.convert('RGBA')
+        background = Image.new('RGBA', rgba.size, (255, 255, 255, 255))
+        image = Image.alpha_composite(background, rgba)
+    image = image.convert('RGB')
+    width, height = image.size
+    side = max(1, int(min(width, height) * fraction))
+    left = (width - side) // 2
+    top = (height - side) // 2
+    patch = image.crop((left, top, left + side, top + side))
+    patch.thumbnail((128, 128))
+    pixels = np.asarray(patch, dtype=np.float32) / 255.0
+    return float((pixels @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)).mean())
+
+
+def brightness_for_luma(luma, target=0.5):
+    """Brightness control value that moves the center toward `target`.
+
+    adjust() maps a pixel v to v ** 2**(-brightness/100); inverting that at the
+    measured center gives the control value. Only brightening is possible, so
+    photos already at or above target get 0.
+    """
+    luma = min(max(luma, 0.02), 0.98)
+    target = min(max(target, 0.02), 0.98)
+    exponent = math.log(target) / math.log(luma)
+    return int(round(min(100.0, max(0.0, -100.0 * math.log2(exponent)))))
 
 
 def process(source, destination, args):
