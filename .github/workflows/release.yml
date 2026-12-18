@@ -1,6 +1,11 @@
 name: Build and publish Windows release
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag, e.g. v1.1.0'
+        required: true
+        default: 'v1.1.0'
 permissions:
   contents: write
 jobs:
@@ -27,7 +32,10 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
         run: |
+          $tag = $env:VERSION.Trim()
+          if ($tag -notmatch '^v\d+(\.\d+){1,2}$') { throw 'Invalid release version' }
           Copy-Item README.md dist/PhotoColorDesk/README.md
           Copy-Item LICENSE dist/PhotoColorDesk/LICENSE
           python collect_licenses.py dist/PhotoColorDesk/THIRD_PARTY_LICENSES
@@ -35,5 +43,16 @@ jobs:
           Compress-Archive -Path dist/PhotoColorDesk -DestinationPath PhotoColorDesk-Windows-x64.zip
           $hash = (Get-FileHash PhotoColorDesk-Windows-x64.zip -Algorithm SHA256).Hash.ToLower()
           "$hash  PhotoColorDesk-Windows-x64.zip" | Out-File -Encoding ascii SHA256SUMS.txt
-          gh release create v1.0.0 PhotoColorDesk-Windows-x64.zip SHA256SUMS.txt --target $env:GITHUB_SHA --title 'Photo Color Desk v1.0.0' --notes 'Windows local photo adjustment and size-limited JPEG export. Scan a selected folder to add sibling photos. See README for usage and limitations.'
+          $notes = @'
+          Windows x64 build: no Python or Conda installation required. Extract the whole folder and run PhotoColorDesk.exe.
+
+          New in this release:
+          - Per-photo "同文件夹" button adds other photos from that photo's folder; photo-picker selection still auto-adds siblings.
+          - Pause / resume a running batch; pause takes effect after the current photo finishes.
+          - Per-photo brightness computed from the central 50% area toward a configurable target. Auto brightness only brightens; files dropped from the browser cannot reveal their original folder, so use "扫描文件夹并添加".
+
+          See README for usage and limitations.
+          '@
+          $notes | Out-File -Encoding utf8 release-notes.md
+          gh release create $tag PhotoColorDesk-Windows-x64.zip SHA256SUMS.txt --target $env:GITHUB_SHA --title "Photo Color Desk $tag" --notes-file release-notes.md
           if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
